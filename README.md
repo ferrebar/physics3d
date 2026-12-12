@@ -1,5 +1,7 @@
 # physics3d
 
+[ferrebar/physics3d](https://pkg.ferron-lang.dev/@ferrebar/physics3d) · `anvil add ferrebar/physics3d`
+
 Rigid body simulation for Ferron, using Jolt Physics through a private C ABI.
 The game owns the clock, the world and the mapping from bodies to entities.
 Each world runs synchronously on the calling thread.
@@ -22,11 +24,11 @@ target/drop
 
 The [example](examples/drop/src/main.fer) drops a bouncing ball onto a
 floor, reports the impacts and prints the final state after 360 ticks.
-For a sibling game, add a path dependency in its `anvil.toml`.
+Add this dependency to `anvil.toml`.
 
 ```toml
 [dependencies]
-physics3d = { path = "../physics3d" }
+physics3d = { package = "ferrebar/physics3d", version = "^0.1.0" }
 ```
 
 ```fer
