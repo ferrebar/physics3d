@@ -1,0 +1,361 @@
+use std.geom.{Quat, Vec3}
+use pkg.{Body, BodyInfo, ContactKind, Motion, Shape, State, World}
+
+const ZERO: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+const DT: f64 = 1.0 / 120.0
+
+fn scene(gravity: f64) -> World {
+  return World.new(Vec3.new(0.0, gravity, 0.0)).expect_ok("world")
+}
+
+fn sphere(w: World, motion: Motion, position: Vec3) -> Body {
+  return w.add(BodyInfo.new(motion, Shape.Sphere(0.5), position)).expect_ok("sphere")
+}
+
+fn read(w: World, body: Body) -> State {
+  return w.state(body).expect_ok("body")
+}
+
+fn advance(w: World, ticks: Int) -> Unit {
+  for _ in 0..ticks {
+    w.step(DT).expect_ok("physics tick")
+  }
+}
+
+#[test("full-sized box falls onto a floor and sleeps, then wakes on impulse")]
+fn drop() -> Unit {
+  let w = scene(-9.81)
+  let floor = w.add(BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(10.0, 1.0, 10.0)), Vec3.new(0.0, -0.5, 0.0))).expect_ok("floor")
+  let box = w.add(BodyInfo.new(Motion.Dynamic, Shape.Box(Vec3.new(1.0, 2.0, 1.0)), Vec3.new(0.0, 4.0, 0.0))).expect_ok("box")
+  var impacts = 0
+  for _ in 0..300 {
+    advance(w, 1)
+    for event in w.contacts() {
+      if event.kind == ContactKind.Begin {
+        impacts += 1
+        expect.equal(event.sensor, false)
+        expect.equal((event.a == floor && event.b == box) || (event.a == box && event.b == floor), true)
+        expect.equal(event.normal.y.abs() > 0.99, true)
+        expect.equal(event.point.y.abs() < 0.03, true)
+      }
+    }
+  }
+  expect.equal(impacts, 1)
+  let rest = read(w, box)
+  expect.equal((rest.position.y - 1.0).abs() < 0.02, true)
+  expect.equal(rest.active, false)
+  expect.equal(rest.velocity.length() < 0.01, true)
+  w.impulse(box, Vec3.new(0.0, 5.0, 0.0)).expect_ok("jump")
+  advance(w, 10)
+  expect.equal(read(w, box).position.y > 1.2, true)
+}
+
+#[test("forces act for one tick and impulses respect mass and inertia")]
+fn mass() -> Unit {
+  let w = scene(-10.0)
+  var info = BodyInfo.new(Motion.Dynamic, Shape.Sphere(0.5), ZERO)
+  info.mass = 2.0
+  info.gravity_scale = 0.5
+  info.linear_damping = 0.0
+  info.angular_damping = 0.0
+  let body = w.add(info).expect_ok("mass")
+  w.impulse(body, Vec3.new(4.0, 0.0, 0.0)).expect_ok("push")
+  expect.equal(read(w, body).velocity.x, 2.0)
+  w.angular_impulse(body, Vec3.new(0.0, 0.0, 0.2)).expect_ok("spin")
+  expect.equal((read(w, body).angular_velocity.z - 1.0).abs() < 0.001, true)
+  w.force(body, Vec3.new(240.0, 0.0, 0.0)).expect_ok("force")
+  w.torque(body, Vec3.new(0.0, 0.0, 24.0)).expect_ok("torque")
+  advance(w, 2)
+  let after = read(w, body)
+  expect.equal((after.velocity.x - 3.0).abs() < 0.001, true)
+  expect.equal((after.velocity.y + 10.0 * DT).abs() < 0.001, true)
+  expect.equal((after.angular_velocity.z - 2.0).abs() < 0.001, true)
+  expect.equal(after.rotation.z > 0.0, true)
+  w.set_velocity(body, ZERO).expect_ok("stop")
+  w.set_angular_velocity(body, ZERO).expect_ok("stop rotation")
+  expect.equal(read(w, body).velocity, ZERO)
+  expect.equal(read(w, body).angular_velocity, ZERO)
+}
+
+#[test("kinematic capsule moves exactly to a target pose, teleport normalizes quaternions")]
+fn kinematic() -> Unit {
+  let w = scene(-10.0)
+  let capsule = w.add(BodyInfo.new(Motion.Kinematic, Shape.Capsule(1.0, 0.2), ZERO)).expect_ok("capsule")
+  let target = Vec3.new(0.2, 0.1, 0.0)
+  let turn = Quat.from_axis_angle(Vec3.new(1.0, 0.0, 0.0), 0.2).expect_some("axis")
+  w.move_kinematic(capsule, target, turn, DT).expect_ok("move")
+  advance(w, 1)
+  let state = read(w, capsule)
+  expect.equal(state.position.distance(target) < 0.0001, true)
+  expect.equal(state.rotation.dot(turn).abs() > 0.99999, true)
+  expect.equal(w.impulse(capsule, target).is_err(), true)
+  w.teleport(capsule, ZERO, Quat.new(0.0, 0.0, 0.0, 5.0)).expect_ok("teleport")
+  expect.equal(read(w, capsule).position, ZERO)
+  expect.equal(read(w, capsule).rotation, Quat.IDENTITY)
+}
+
+#[test("contact snapshots keep sensor identity after destruction and slot reuse")]
+fn triggers() -> Unit {
+  let w = scene(0.0)
+  var trigger = BodyInfo.new(Motion.Static, Shape.Sphere(1.0), ZERO)
+  trigger.sensor = true
+  trigger.category = 2
+  trigger.mask = 1
+  let zone = w.add(trigger).expect_ok("sensor")
+  let body = sphere(w, Motion.Dynamic, Vec3.new(1.0, 0.0, 0.0))
+  advance(w, 1)
+  let events = w.contacts()
+  expect.equal(events.len(), 1)
+  expect.equal(events[0].kind == ContactKind.Begin, true)
+  expect.equal(events[0].sensor, true)
+  advance(w, 1)
+  expect.equal(w.contacts()[0].kind == ContactKind.Stay, true)
+  expect.equal(read(w, body).position.x, 1.0)
+  w.remove(body).expect_ok("remove")
+  let next = sphere(w, Motion.Dynamic, Vec3.new(7.0, 0.0, 0.0))
+  advance(w, 1)
+  let last = w.contacts()[0]
+  expect.equal(last.kind == ContactKind.End, true)
+  expect.equal(last.a == body || last.b == body, true)
+  expect.equal(last.a == zone || last.b == zone, true)
+  expect.equal(next == body, false)
+  expect.equal(events[0].kind == ContactKind.Begin, true)
+  advance(w, 1)
+  expect.equal(w.contacts().len(), 0)
+}
+
+#[test("both category masks must admit the pair, a sensor allows passage")]
+fn filters() -> Unit {
+  let w = scene(0.0)
+  var trigger = BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(2.0, 2.0, 2.0)), ZERO)
+  trigger.category = 2
+  trigger.mask = 1
+  trigger.sensor = true
+  let zone = w.add(trigger).expect_ok("zone")
+  var info = BodyInfo.new(Motion.Dynamic, Shape.Sphere(0.1), Vec3.new(-2.0, 0.0, 0.0))
+  info.category = 1
+  info.mask = 2
+  info.velocity = Vec3.new(6.0, 0.0, 0.0)
+  info.linear_damping = 0.0
+  let valid = w.add(info).expect_ok("valid")
+  info.category = 4
+  let denied = w.add(info).expect_ok("rejected by sensor")
+  info.category = 1
+  info.mask = 4
+  let ignored = w.add(info).expect_ok("rejected by body")
+  var begins = 0
+  var ends = 0
+  for _ in 0..80 {
+    advance(w, 1)
+    for event in w.contacts() {
+      expect.equal((event.a == zone && event.b == valid) || (event.a == valid && event.b == zone), true)
+      if event.kind == ContactKind.Begin {
+        begins += 1
+      }
+      if event.kind == ContactKind.End {
+        ends += 1
+      }
+    }
+  }
+  expect.equal(begins, 1)
+  expect.equal(ends, 1)
+  for body in [valid, denied, ignored] {
+    expect.equal((read(w, body).position.x - 2.0).abs() < 0.001, true)
+  }
+}
+
+#[test("segment cast returns closest normal and fraction, respects masks and sensors")]
+fn rays() -> Unit {
+  let w = scene(0.0)
+  let cylinder = w.add(BodyInfo.new(Motion.Static, Shape.Cylinder(2.0, 0.5), ZERO)).expect_ok("cylinder")
+  var info = BodyInfo.new(Motion.Static, Shape.Sphere(0.5), Vec3.new(0.0, 2.0, 0.0))
+  info.sensor = true
+  info.category = 4
+  let sensor = w.add(info).expect_ok("zone")
+  let origin = Vec3.new(0.0, 5.0, 0.0)
+  let delta = Vec3.new(0.0, -8.0, 0.0)
+  let hit = w.raycast(origin, delta).expect_some("solid")
+  expect.equal(hit.body == cylinder, true)
+  expect.equal((hit.fraction - 0.5).abs() < 0.0001, true)
+  expect.equal((hit.point.y - 1.0).abs() < 0.0001, true)
+  expect.equal(hit.normal.y > 0.99, true)
+  let trigger = w.raycast_filtered(origin, delta, 4, true).expect_some("trigger")
+  expect.equal(trigger.body == sensor, true)
+  expect.equal(w.raycast_filtered(origin, delta, 4, false).is_none(), true)
+  expect.equal(w.raycast(origin, delta * 0.25).is_none(), true)
+  expect.equal(w.raycast(origin, ZERO).is_none(), true)
+  let inside = w.raycast(ZERO, delta).expect_some("inside")
+  expect.equal(inside.fraction, 0.0)
+  expect.equal(inside.normal.y, 1.0)
+}
+
+#[test("distance joint holds a suspended weight until released")]
+fn tether() -> Unit {
+  let w = scene(-10.0)
+  let anchor = sphere(w, Motion.Static, ZERO)
+  let p = Vec3.new(0.0, -2.0, 0.0)
+  let bob = sphere(w, Motion.Dynamic, p)
+  let rope = w.distance_joint(anchor, bob, ZERO, p, 0.0, 2.0).expect_ok("tether")
+  advance(w, 180)
+  expect.equal(read(w, bob).position.distance(p) < 0.01, true)
+  w.detach(rope).expect_ok("release")
+  expect.equal(w.detach(rope).is_err(), true)
+  advance(w, 60)
+  expect.equal(read(w, bob).position.y < -3.0, true)
+}
+
+#[test("point joint permits rotation, deleting a body releases its joint")]
+fn pivot() -> Unit {
+  let w = scene(-10.0)
+  let anchor = sphere(w, Motion.Static, ZERO)
+  let bob = sphere(w, Motion.Dynamic, Vec3.new(0.0, -2.0, 0.0))
+  let pivot = w.point_joint(anchor, bob, ZERO).expect_ok("pivot")
+  w.impulse(bob, Vec3.new(2.0, 0.0, 0.0)).expect_ok("swing")
+  advance(w, 30)
+  let state = read(w, bob)
+  expect.equal(state.position.x > 0.25, true)
+  expect.equal((state.position.length() - 2.0).abs() < 0.01, true)
+  w.remove(anchor).expect_ok("remove")
+  expect.equal(w.detach(pivot).is_err(), true)
+  advance(w, 60)
+  expect.equal(read(w, bob).position.y < -2.5, true)
+}
+
+#[test("continuous sphere collides with a thin wall in one tick")]
+fn continuous() -> Unit {
+  let w = scene(0.0)
+  let wall = w.add(BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(0.05, 2.0, 2.0)), ZERO)).expect_ok("wall")
+  var info = BodyInfo.new(Motion.Dynamic, Shape.Sphere(0.1), Vec3.new(-1.0, 0.0, 0.0))
+  info.velocity = Vec3.new(300.0, 0.0, 0.0)
+  info.continuous = true
+  info.restitution = 0.8
+  let ball = w.add(info).expect_ok("ball")
+  advance(w, 1)
+  expect.equal(read(w, ball).position.x < read(w, wall).position.x, true)
+  expect.equal(read(w, ball).velocity.x < -100.0, true)
+}
+
+#[test("invalid geometry, pose, material, timestep and filters return errors")]
+fn invalid() -> Unit {
+  let w = scene(0.0)
+  for shape in [
+    Shape.Sphere(0.0),
+    Shape.Box(Vec3.new(1.0, -1.0, 1.0)),
+    Shape.Cylinder(0.0, 1.0),
+    Shape.Capsule(1.0, -0.1),
+  ] {
+    expect.equal(w.add(BodyInfo.new(Motion.Dynamic, shape, ZERO)).is_err(), true)
+  }
+  var info = BodyInfo.new(Motion.Dynamic, Shape.Sphere(0.5), ZERO)
+  info.mass = 0.0
+  expect.equal(w.add(info).is_err(), true)
+  info.mass = 1.0
+  info.mask = 256
+  expect.equal(w.add(info).is_err(), true)
+  info.mask = 255
+  info.rotation = Quat.new(0.0, 0.0, 0.0, 0.0)
+  expect.equal(w.add(info).is_err(), true)
+  info.rotation = Quat.IDENTITY
+  info.restitution = 1.1
+  expect.equal(w.add(info).is_err(), true)
+  let body = sphere(w, Motion.Static, ZERO)
+  expect.equal(w.move_kinematic(body, ZERO, Quat.IDENTITY, DT).is_err(), true)
+  expect.equal(w.set_velocity(body, ZERO).is_err(), true)
+  expect.equal(w.step(0.0).is_err(), true)
+  expect.equal(w.step(-DT).is_err(), true)
+  expect.equal(w.step(1.01).is_err(), true)
+}
+
+#[test("stale handles stay invalid across worlds and Jolt body id rollover")]
+fn stale() -> Unit {
+  let w = scene(0.0)
+  let other = scene(-1.0)
+  let foreign = sphere(other, Motion.Dynamic, ZERO)
+  let stale = sphere(w, Motion.Dynamic, ZERO)
+  expect.equal(w.state(foreign).is_err(), true)
+  expect.equal(w.remove(foreign).is_err(), true)
+  expect.equal(w.point_joint(foreign, stale, ZERO).is_err(), true)
+  expect.equal(w.point_joint(stale, stale, ZERO).is_err(), true)
+  w.remove(stale).expect_ok("remove")
+  other.close()
+  for _ in 0..300 {
+    let body = sphere(w, Motion.Dynamic, ZERO)
+    expect.equal(w.state(stale).is_err(), true)
+    expect.equal(w.impulse(foreign, ZERO).is_err(), true)
+    w.remove(body).expect_ok("remove")
+  }
+  expect.equal(w.remove(stale).is_err(), true)
+}
+
+#[test("removing a support wakes sleeping bodies resting on it or connected to it")]
+fn remove_support() -> Unit {
+  let w = scene(-9.81)
+  let floor = w.add(BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(4.0, 1.0, 4.0)), Vec3.new(0.0, -0.5, 0.0))).expect_ok("floor")
+  let ball = sphere(w, Motion.Dynamic, Vec3.new(0.0, 0.5, 0.0))
+  let start = Vec3.new(0.0, -4.0, 0.0)
+  let bob = sphere(w, Motion.Dynamic, start)
+  let rope = w.distance_joint(floor, bob, ZERO, start, 0.0, 4.0).expect_ok("rope")
+  advance(w, 180)
+  expect.equal(read(w, ball).active, false)
+  expect.equal(read(w, bob).active, false)
+  w.remove(floor).expect_ok("remove platform")
+  expect.equal(w.detach(rope).is_err(), true)
+  advance(w, 60)
+  expect.equal(read(w, ball).position.y < 0.0, true)
+  expect.equal(read(w, bob).position.y < -4.5, true)
+}
+
+#[test("teleporting a static platform out from under a sleeper wakes it")]
+fn move_support() -> Unit {
+  let w = scene(-9.81)
+  let floor = w.add(BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(4.0, 1.0, 4.0)), Vec3.new(0.0, -0.5, 0.0))).expect_ok("floor")
+  let ball = sphere(w, Motion.Dynamic, Vec3.new(0.0, 0.5, 0.0))
+  advance(w, 180)
+  expect.equal(read(w, ball).active, false)
+  w.teleport(floor, Vec3.new(10.0, -0.5, 0.0), Quat.IDENTITY).expect_ok("shift floor")
+  advance(w, 60)
+  expect.equal(read(w, ball).position.y < 0.0, true)
+}
+
+#[test("kinematic character enters a static trigger, then leaves it")]
+fn character_trigger() -> Unit {
+  let w = scene(0.0)
+  var zone = BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(1.0, 1.0, 1.0)), ZERO)
+  zone.sensor = true
+  let trigger = w.add(zone).expect_ok("zone")
+  let character = w.add(BodyInfo.new(Motion.Kinematic, Shape.Capsule(1.0, 0.25), Vec3.new(-1.5, 0.0, 0.0))).expect_ok("character")
+  w.set_velocity(character, Vec3.new(6.0, 0.0, 0.0)).expect_ok("move")
+  var begins = 0
+  var ends = 0
+  for _ in 0..60 {
+    advance(w, 1)
+    for event in w.contacts() {
+      expect.equal(event.a == trigger || event.b == trigger, true)
+      if event.kind == ContactKind.Begin {
+        begins += 1
+      }
+      if event.kind == ContactKind.End {
+        ends += 1
+      }
+    }
+  }
+  expect.equal(begins, 1)
+  expect.equal(ends, 1)
+  expect.equal(read(w, character).position.x > 1.4, true)
+}
+
+#[test("joint rejects invalid distance limits and cross-world detach")]
+fn joint_limits() -> Unit {
+  let w = scene(0.0)
+  let other = scene(0.0)
+  let p = Vec3.new(0.0, -2.0, 0.0)
+  let a = sphere(w, Motion.Static, ZERO)
+  let b = sphere(w, Motion.Dynamic, p)
+  expect.equal(w.distance_joint(a, b, ZERO, p, -1.0, 2.0).is_err(), true)
+  expect.equal(w.distance_joint(a, b, ZERO, p, 3.0, 2.0).is_err(), true)
+  let rod = w.distance_joint(a, b, ZERO, p, 2.0, 2.0).expect_ok("rod")
+  expect.equal(other.detach(rod).is_err(), true)
+  w.impulse(b, Vec3.new(0.0, 4.0, 0.0)).expect_ok("push")
+  advance(w, 30)
+  expect.equal(read(w, b).position.distance(p) < 0.01, true)
+}

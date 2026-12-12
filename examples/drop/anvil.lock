@@ -1,0 +1,17 @@
+version = 1
+root = "."
+
+[[packages]]
+source = "."
+name = "drop"
+version = "0.1.0"
+fingerprint = "fnv1a64:f540a8ef4ce5ce51"
+
+[packages.dependencies]
+physics3d = "../.."
+
+[[packages]]
+source = "../.."
+name = "physics3d"
+version = "0.1.0"
+fingerprint = "fnv1a64:6e69dd6f7fdd645e"

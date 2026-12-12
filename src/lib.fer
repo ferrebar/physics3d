@@ -1,0 +1,386 @@
+// Rigid bodies backed by Jolt. All simulation state belongs to a World.
+use std.ffi.{CBuffer, Ptr}
+use std.geom.{Quat, Vec3}
+
+opaque type NativeWorld
+
+extern "C" {
+  fn fp3_open(x: f64, y: f64, z: f64) -> Ptr[NativeWorld]
+  fn fp3_close(w: Ptr[NativeWorld]) -> Unit
+  fn fp3_add(
+    w: Ptr[NativeWorld],
+    motion: i32,
+    kind: i32,
+    category: i64,
+    mask: i64,
+    sensor: i32,
+    continuous: i32,
+    data: List[f64]
+  ) -> u64
+  fn fp3_remove(w: Ptr[NativeWorld], id: u64) -> i32
+  fn fp3_state(w: Ptr[NativeWorld], id: u64, data: Ptr[f64]) -> i32
+  fn fp3_transform(w: Ptr[NativeWorld], id: u64, data: List[f64], seconds: f64) -> i32
+  fn fp3_apply(w: Ptr[NativeWorld], id: u64, mode: i32, x: f64, y: f64, z: f64) -> i32
+  fn fp3_step(w: Ptr[NativeWorld], seconds: f64) -> i32
+  fn fp3_count(w: Ptr[NativeWorld]) -> i64
+  fn fp3_contact(w: Ptr[NativeWorld], index: i64, pair: Ptr[u64], data: Ptr[f64]) -> i32
+  fn fp3_ray(w: Ptr[NativeWorld], ray: List[f64], mask: i64, sensors: i32, data: Ptr[f64]) -> u64
+  fn fp3_joint(w: Ptr[NativeWorld], a: u64, b: u64, data: List[f64]) -> u64
+  fn fp3_detach(w: Ptr[NativeWorld], id: u64) -> i32
+}
+
+pub struct PhysicsError {
+  pub message: String,
+}
+
+impl Display for PhysicsError {
+  fn to_string(self) -> String {
+    return self.message
+  }
+}
+
+fn checked(status: i32, message: String) -> Result[Unit, PhysicsError] {
+  if status == 0i32 {
+    return Err(PhysicsError { message: message })
+  }
+  return Ok(Unit)
+}
+
+fn flag(value: Bool) -> i32 {
+  if value {
+    return 1i32
+  }
+  return 0i32
+}
+
+#[derive(Eq, Hash)]
+pub struct Body {
+  id: u64,
+}
+
+#[derive(Eq, Hash)]
+pub struct Joint {
+  id: u64,
+}
+
+#[derive(Eq)]
+pub type Motion = | Static | Kinematic | Dynamic
+
+/// All sizes and heights are full lengths in metres. Capsule height excludes
+/// its hemispheres. Cylinders and capsules are aligned to their local Y axis.
+pub type Shape =
+  | Box(size: Vec3)
+  | Sphere(radius: f64)
+  | Capsule(height: f64, radius: f64)
+  | Cylinder(height: f64, radius: f64)
+
+pub struct BodyInfo {
+  pub motion: Motion,
+  pub shape: Shape,
+  pub position: Vec3,
+  pub rotation: Quat,
+  pub velocity: Vec3,
+  pub angular_velocity: Vec3,
+  pub mass: f64,
+  pub friction: f64,
+  pub restitution: f64,
+  pub gravity_scale: f64,
+  pub linear_damping: f64,
+  pub angular_damping: f64,
+  pub category: Int,
+  pub mask: Int,
+  pub sensor: Bool,
+  pub continuous: Bool,
+}
+
+impl BodyInfo {
+  pub fn new(motion: Motion, shape: Shape, position: Vec3) -> BodyInfo {
+    return BodyInfo {
+      motion: motion,
+      shape: shape,
+      position: position,
+      rotation: Quat.IDENTITY,
+      velocity: Vec3.new(0.0, 0.0, 0.0),
+      angular_velocity: Vec3.new(0.0, 0.0, 0.0),
+      mass: 1.0,
+      friction: 0.5,
+      restitution: 0.0,
+      gravity_scale: 1.0,
+      linear_damping: 0.05,
+      angular_damping: 0.05,
+      category: 1,
+      mask: 255,
+      sensor: false,
+      continuous: false,
+    }
+  }
+}
+
+pub struct State {
+  pub position: Vec3,
+  pub rotation: Quat,
+  pub velocity: Vec3,
+  pub angular_velocity: Vec3,
+  pub active: Bool,
+}
+
+#[derive(Eq)]
+pub type ContactKind = | Begin | Stay | End
+
+pub struct Contact {
+  pub a: Body,
+  pub b: Body,
+  pub kind: ContactKind,
+  pub point: Vec3,
+  pub normal: Vec3,
+  pub sensor: Bool,
+}
+
+pub struct RayHit {
+  pub body: Body,
+  pub point: Vec3,
+  pub normal: Vec3,
+  pub fraction: f64,
+}
+
+#[foreign_resource(close = release_world)]
+pub struct World {
+  handle: Ptr[NativeWorld],
+}
+
+fn release_world(world: World) -> Unit {
+  fp3_close(world.handle)
+}
+
+fn joint_result(id: u64) -> Result[Joint, PhysicsError] {
+  if id == 0u64 {
+    return Err(
+      PhysicsError {
+        message: "Joint requires valid anchors and distinct live bodies including one dynamic body"
+      }
+    )
+  }
+  return Ok(Joint { id: id })
+}
+
+impl World {
+  pub fn new(gravity: Vec3) -> Result[World, PhysicsError] {
+    let handle = fp3_open(gravity.x, gravity.y, gravity.z)
+    if handle.is_null() {
+      return Err(PhysicsError { message: "Invalid gravity" })
+    }
+    return Ok(World { handle: handle })
+  }
+
+  pub fn close(take self) -> Unit {
+  }
+
+  pub fn add(self, info: BodyInfo) -> Result[Body, PhysicsError] {
+    let motion = match info.motion {
+      Static => 0i32
+      Kinematic => 1i32
+      Dynamic => 2i32
+    }
+    let (kind, x, y, z) = match info.shape {
+      Box(size) => (0i32, size.x, size.y, size.z)
+      Sphere(radius) => (1i32, radius, 0.0, 0.0)
+      Capsule(height, radius) => (2i32, height, radius, 0.0)
+      Cylinder(height, radius) => (3i32, height, radius, 0.0)
+    }
+    let p = info.position
+    let q = info.rotation
+    let v = info.velocity
+    let spin = info.angular_velocity
+    let data = [
+      x,
+      y,
+      z,
+      p.x,
+      p.y,
+      p.z,
+      q.x,
+      q.y,
+      q.z,
+      q.w,
+      v.x,
+      v.y,
+      v.z,
+      spin.x,
+      spin.y,
+      spin.z,
+      info.mass,
+      info.friction,
+      info.restitution,
+      info.gravity_scale,
+      info.linear_damping,
+      info.angular_damping,
+    ]
+    let id = fp3_add(
+      self.handle,
+      motion,
+      kind,
+      info.category,
+      info.mask,
+      flag(info.sensor),
+      flag(info.continuous),
+      data
+    )
+    if id == 0u64 {
+      return Err(
+        PhysicsError { message: "Invalid body dimensions, pose, properties or filter, or world at capacity" }
+      )
+    }
+    return Ok(Body { id: id })
+  }
+
+  /// Also releases all joints attached to this body.
+  pub fn remove(self, body: Body) -> Result[Unit, PhysicsError] {
+    return checked(fp3_remove(self.handle, body.id), "Body is no longer in this world")
+  }
+
+  pub fn state(self, body: Body) -> Result[State, PhysicsError] {
+    var data = CBuffer[f64].new(13)
+    let status = fp3_state(self.handle, body.id, data.ptr())
+    checked(status, "Body is no longer in this world")?
+    return Ok(
+      State {
+        position: Vec3.new(data[0], data[1], data[2]),
+        rotation: Quat.new(data[3], data[4], data[5], data[6]),
+        velocity: Vec3.new(data[7], data[8], data[9]),
+        angular_velocity: Vec3.new(data[10], data[11], data[12]),
+        active: status == 2i32,
+      }
+    )
+  }
+
+  /// Place any body immediately, preserving its velocities.
+  pub fn teleport(self, body: Body, position: Vec3, rotation: Quat) -> Result[Unit, PhysicsError] {
+    let pose = [position.x, position.y, position.z, rotation.x, rotation.y, rotation.z, rotation.w]
+    return checked(fp3_transform(self.handle, body.id, pose, 0.0), "Invalid body or pose")
+  }
+
+  /// Set velocities to reach a target pose over the next step.
+  pub fn move_kinematic(self, body: Body, position: Vec3, rotation: Quat, seconds: f64) -> Result[Unit, PhysicsError] {
+    if !(seconds > 0.0) {
+      return Err(PhysicsError { message: "Expected positive kinematic duration" })
+    }
+    let pose = [position.x, position.y, position.z, rotation.x, rotation.y, rotation.z, rotation.w]
+    return checked(fp3_transform(self.handle, body.id, pose, seconds), "Invalid kinematic body, pose or duration")
+  }
+
+  pub fn set_velocity(self, body: Body, v: Vec3) -> Result[Unit, PhysicsError] {
+    return checked(
+      fp3_apply(self.handle, body.id, 0i32, v.x, v.y, v.z),
+      "Expected a moving body and valid velocity"
+    )
+  }
+
+  pub fn set_angular_velocity(self, body: Body, v: Vec3) -> Result[Unit, PhysicsError] {
+    return checked(
+      fp3_apply(self.handle, body.id, 1i32, v.x, v.y, v.z),
+      "Expected a moving body and valid angular velocity"
+    )
+  }
+
+  pub fn impulse(self, body: Body, v: Vec3) -> Result[Unit, PhysicsError] {
+    return checked(
+      fp3_apply(self.handle, body.id, 2i32, v.x, v.y, v.z),
+      "Expected a dynamic body and valid impulse"
+    )
+  }
+
+  pub fn angular_impulse(self, body: Body, v: Vec3) -> Result[Unit, PhysicsError] {
+    return checked(
+      fp3_apply(self.handle, body.id, 3i32, v.x, v.y, v.z),
+      "Expected a dynamic body and valid angular impulse"
+    )
+  }
+
+  pub fn force(self, body: Body, v: Vec3) -> Result[Unit, PhysicsError] {
+    return checked(
+      fp3_apply(self.handle, body.id, 4i32, v.x, v.y, v.z),
+      "Expected a dynamic body and valid force"
+    )
+  }
+
+  pub fn torque(self, body: Body, v: Vec3) -> Result[Unit, PhysicsError] {
+    return checked(
+      fp3_apply(self.handle, body.id, 5i32, v.x, v.y, v.z),
+      "Expected a dynamic body and valid torque"
+    )
+  }
+
+  /// Run one physics step. Use a fixed tick, e.g. 1 / 120 seconds.
+  pub fn step(self, seconds: f64) -> Result[Unit, PhysicsError] {
+    let status = fp3_step(self.handle, seconds)
+    if status < 0i32 {
+      return Err(PhysicsError { message: "Jolt ran out of pair or contact capacity during the step" })
+    }
+    return checked(status, "Expected a time step between 0.000001 and 1 second")
+  }
+
+  /// Snapshot of the last step. An End can refer to a removed or sleeping body.
+  pub fn contacts(self) -> List[Contact] {
+    var events: List[Contact] = []
+    let count = fp3_count(self.handle)
+    if count == 0 {
+      return events
+    }
+    var pair = CBuffer[u64].new(2)
+    var data = CBuffer[f64].new(7)
+    for i in 0..count {
+      let kind = match fp3_contact(self.handle, i, pair.ptr(), data.ptr()) {
+        0i32 => ContactKind.Begin
+        1i32 => ContactKind.Stay
+        _ => ContactKind.End
+      }
+      events.push(
+        Contact {
+          a: Body { id: pair[0] },
+          b: Body { id: pair[1] },
+          kind: kind,
+          point: Vec3.new(data[0], data[1], data[2]),
+          normal: Vec3.new(data[3], data[4], data[5]),
+          sensor: data[6] != 0.0,
+        }
+      )
+    }
+    return events
+  }
+
+  /// Closest solid hit on the segment from origin to origin + delta.
+  pub fn raycast(self, origin: Vec3, delta: Vec3) -> Option[RayHit] {
+    return self.raycast_filtered(origin, delta, 255, false)
+  }
+
+  pub fn raycast_filtered(self, origin: Vec3, delta: Vec3, mask: Int, sensors: Bool) -> Option[RayHit] {
+    var data = CBuffer[f64].new(7)
+    let ray = [origin.x, origin.y, origin.z, delta.x, delta.y, delta.z]
+    let id = fp3_ray(self.handle, ray, mask, flag(sensors), data.ptr())
+    if id == 0u64 {
+      return None
+    }
+    return Some(
+      RayHit {
+        body: Body { id: id },
+        point: Vec3.new(data[0], data[1], data[2]),
+        normal: Vec3.new(data[3], data[4], data[5]),
+        fraction: data[6],
+      }
+    )
+  }
+
+  /// Join two bodies at a common world point, allowing free rotation.
+  pub fn point_joint(self, a: Body, b: Body, anchor: Vec3) -> Result[Joint, PhysicsError] {
+    return joint_result(fp3_joint(self.handle, a.id, b.id, [anchor.x, anchor.y, anchor.z]))
+  }
+
+  /// Constrain separation of two world anchors. Use equal limits for a rod.
+  pub fn distance_joint(self, a: Body, b: Body, p: Vec3, q: Vec3, minimum: f64, maximum: f64) -> Result[Joint, PhysicsError] {
+    return joint_result(fp3_joint(self.handle, a.id, b.id, [p.x, p.y, p.z, q.x, q.y, q.z, minimum, maximum]))
+  }
+
+  pub fn detach(self, joint: Joint) -> Result[Unit, PhysicsError] {
+    return checked(fp3_detach(self.handle, joint.id), "Joint is no longer in this world")
+  }
+}

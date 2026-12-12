@@ -1,0 +1,8 @@
+version = 1
+root = "."
+
+[[packages]]
+source = "."
+name = "physics3d"
+version = "0.1.0"
+fingerprint = "fnv1a64:6e69dd6f7fdd645e"

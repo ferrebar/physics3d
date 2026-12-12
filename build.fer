@@ -1,0 +1,9 @@
+use anvil.build.Build
+
+fn build(b: mut Build) -> Unit {
+  let bridge = b.library("ferrebar_physics3d").include("vendor").define("NDEBUG", "1").define("JPH_DOUBLE_PRECISION", "1").flag("-std=c++17").flag("-fno-rtti")
+  bridge.sources("native/physics.cpp")
+  let jolt = b.library("ferrebar_jolt").include("vendor").define("NDEBUG", "1").define("JPH_DOUBLE_PRECISION", "1").flag("-std=c++17").flag("-fno-rtti")
+  jolt.sources("vendor/Jolt/**/*.cpp").exclude("vendor/Jolt/Compute/DX12/**").exclude("vendor/Jolt/Compute/VK/**")
+  b.link_system("pthread")
+}

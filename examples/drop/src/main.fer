@@ -1,0 +1,22 @@
+use std.env.Env
+use std.geom.Vec3
+use physics3d.{BodyInfo, ContactKind, Motion, PhysicsError, Shape, World}
+
+fn main(env: Env) -> Result[Unit, PhysicsError] {
+  let world = World.new(Vec3.new(0.0, -9.81, 0.0))?
+  let floor = world.add(BodyInfo.new(Motion.Static, Shape.Box(Vec3.new(10.0, 1.0, 10.0)), Vec3.new(0.0, -0.5, 0.0)))?
+  var info = BodyInfo.new(Motion.Dynamic, Shape.Sphere(0.5), Vec3.new(0.0, 4.0, 0.0))
+  info.restitution = 0.55
+  let ball = world.add(info)?
+  for tick in 0..360 {
+    world.step(1.0 / 120.0)?
+    for event in world.contacts() {
+      if event.kind == ContactKind.Begin && (event.a == floor || event.b == floor) {
+        env.console.print("Hit the floor at tick {tick}, contact {event.point}")
+      }
+    }
+  }
+  let state = world.state(ball)?
+  env.console.print("Final position {state.position}, velocity {state.velocity}")
+  return Ok(Unit)
+}
