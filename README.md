@@ -8,6 +8,8 @@ Each world runs synchronously on the calling thread.
 
 Use Ferron 0.11.0-alpha.5 and a C++17 compiler on Linux. Anvil builds the
 vendored CPU library and bridge from source and caches the native archives.
+On Linux, the final binary links shared libstdc++ and libgcc_s so the
+exception runtime is shared with OpenAL Soft and other C++ libraries.
 No network access, CMake, global Jolt installation, GPU or window is required.
 
 ```sh

@@ -6,4 +6,10 @@ fn build(b: mut Build) -> Unit {
   let jolt = b.library("ferrebar_jolt").include("vendor").define("NDEBUG", "1").define("JPH_DOUBLE_PRECISION", "1").flag("-std=c++17").flag("-fno-rtti")
   jolt.sources("vendor/Jolt/**/*.cpp").exclude("vendor/Jolt/Compute/DX12/**").exclude("vendor/Jolt/Compute/VK/**")
   b.link_system("pthread")
+  // Keep a single exception runtime when a game also loads C++ libraries
+  // such as OpenAL Soft. Mixing static and shared unwinders can abort.
+  if b.target.os=="linux" {
+    b.link_system("stdc++")
+    b.link_system("gcc_s")
+  }
 }
